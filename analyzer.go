@@ -9,7 +9,6 @@ import (
 
 type URLAnalyzer struct{}
 
-
 func (URLAnalyzer) Validate(input string) error {
 	_, err := parseURL(input)
 	return err
@@ -26,7 +25,7 @@ func (URLAnalyzer) Analyze(input string) (Result, error) {
 		port = 443
 	}
 	if p := u.Port(); p != "" {
-		port, _ = strconv.Atoi(p) 
+		port, _ = strconv.Atoi(p)
 	}
 
 	path := u.Path
