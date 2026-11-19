@@ -12,13 +12,17 @@ func TestMoveTo(t *testing.T) {
 		to      Status
 		wantErr bool
 	}{
-		{"pending to processing", StatusPending, StatusProcessing, false},
+		{"pending to queued", StatusPending, StatusQueued, false},
+		{"queued to processing", StatusQueued, StatusProcessing, false},
 		{"processing to completed", StatusProcessing, StatusCompleted, false},
 		{"processing to failed", StatusProcessing, StatusFailed, false},
+		{"pending to processing", StatusPending, StatusProcessing, true},
 		{"pending to completed", StatusPending, StatusCompleted, true},
-		{"processing to processing", StatusProcessing, StatusProcessing, true},
-		{"completed to processing", StatusCompleted, StatusProcessing, true},
-		{"failed to processing", StatusFailed, StatusProcessing, true},
+		{"queued to completed", StatusQueued, StatusCompleted, true},
+		{"queued to queued", StatusQueued, StatusQueued, true},
+		{"processing to queued", StatusProcessing, StatusQueued, true},
+		{"completed to queued", StatusCompleted, StatusQueued, true},
+		{"failed to queued", StatusFailed, StatusQueued, true},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
