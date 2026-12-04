@@ -1,60 +1,51 @@
 package main
 
 import (
-	"errors"
+	"context"
+	"flag"
 	"fmt"
+	"log"
+	"net"
 	"os"
-)
-
-const (
-	workers   = 3
-	queueSize = 10
+	"os/signal"
+	"syscall"
+	"time"
 )
 
 func main() {
-	urls := os.Args[1:]
-	if len(urls) == 0 {
-		urls = []string{
-			"https://Example.com:8443/docs/go/intro?lang=en&v=1#top",
-			"http://example.com",
-			"https://go.dev/doc/install",
-			"ftp://example.com",
-			"",
-		}
-	}
-
-	m, err := NewManager(URLAnalyzer{}, workers, queueSize)
-	if err != nil {
+	if err := run(); err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
 		os.Exit(1)
 	}
+}
 
-	var ids []string
-	for _, u := range urls {
-		t, err := m.Create(u)
-		if errors.Is(err, ErrInvalidInput) {
-			fmt.Printf("rejected %q: %v\n", u, err)
-			continue
-		}
-		if err != nil {
-			fmt.Fprintln(os.Stderr, "error:", err)
-			os.Exit(1)
-		}
-		if err := m.Submit(t.ID); err != nil {
-			fmt.Printf("not submitted %s: %v\n", t.ID, err)
-			continue
-		}
-		ids = append(ids, t.ID)
+func run() error {
+	addr := flag.String("addr", ":8080", "listen address")
+	workers := flag.Int("workers", 3, "number of workers (at least 2)")
+	queueSize := flag.Int("queue", 10, "task queue capacity")
+	taskTimeout := flag.Duration("task-timeout", 30*time.Second, "time limit for processing one task")
+	shutdownTimeout := flag.Duration("shutdown-timeout", 10*time.Second, "time limit for graceful shutdown")
+	delay := flag.Duration("delay", 0, "simulated extra processing time per task")
+	flag.Parse()
+
+	m, err := NewManager(URLAnalyzer{Delay: *delay}, *workers, *queueSize, WithTaskTimeout(*taskTimeout))
+	if err != nil {
+		return err
 	}
 
-	m.Stop()
-
-	for _, id := range ids {
-		t, err := m.Get(id)
-		if err != nil {
-			fmt.Fprintln(os.Stderr, "error:", err)
-			os.Exit(1)
-		}
-		fmt.Printf("%s [%s] %s\n  %+v\n", t.ID, t.Status, t.Input, t.Result)
+	ln, err := net.Listen("tcp", *addr)
+	if err != nil {
+		m.Stop()
+		return err
 	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	log.Printf("listening on %s (workers=%d, queue=%d)", ln.Addr(), *workers, *queueSize)
+	if err := serve(ctx, ln, m, *shutdownTimeout); err != nil {
+		return err
+	}
+	log.Println("stopped")
+	return nil
 }
