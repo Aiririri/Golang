@@ -1,23 +1,40 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 )
 
-type URLAnalyzer struct{}
+type URLAnalyzer struct {
+	Delay time.Duration
+}
 
 func (URLAnalyzer) Validate(input string) error {
 	_, err := parseURL(input)
 	return err
 }
 
-func (URLAnalyzer) Analyze(input string) (Result, error) {
+func (a URLAnalyzer) Analyze(ctx context.Context, input string) (Result, error) {
+	if err := ctx.Err(); err != nil {
+		return Result{}, err
+	}
 	u, err := parseURL(input)
 	if err != nil {
 		return Result{}, err
+	}
+
+	if a.Delay > 0 {
+		timer := time.NewTimer(a.Delay)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			return Result{}, ctx.Err()
+		}
 	}
 
 	port := 80

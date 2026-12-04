@@ -25,14 +25,14 @@ const (
 )
 
 type Result struct {
-	Scheme      string
-	Host        string
-	Port        int
-	IsSecure    bool
-	Path        string
-	PathDepth   int
-	QueryParams int
-	HasFragment bool
+	Scheme      string `json:"scheme"`
+	Host        string `json:"host"`
+	Port        int    `json:"port"`
+	IsSecure    bool   `json:"is_secure"`
+	Path        string `json:"path"`
+	PathDepth   int    `json:"path_depth"`
+	QueryParams int    `json:"query_params"`
+	HasFragment bool   `json:"has_fragment"`
 }
 
 type Task struct {

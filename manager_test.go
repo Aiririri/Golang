@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"testing"
 	"time"
@@ -9,7 +10,7 @@ import (
 type failingAnalyzer struct{}
 
 func (failingAnalyzer) Validate(string) error { return nil }
-func (failingAnalyzer) Analyze(string) (Result, error) {
+func (failingAnalyzer) Analyze(context.Context, string) (Result, error) {
 	return Result{}, errors.New("boom")
 }
 

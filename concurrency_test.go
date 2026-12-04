@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"sync"
@@ -32,7 +33,7 @@ func (b *blockingAnalyzer) open() {
 
 func (b *blockingAnalyzer) Validate(string) error { return nil }
 
-func (b *blockingAnalyzer) Analyze(input string) (Result, error) {
+func (b *blockingAnalyzer) Analyze(ctx context.Context, input string) (Result, error) {
 	n := b.active.Add(1)
 	for {
 		p := b.peak.Load()
@@ -40,10 +41,14 @@ func (b *blockingAnalyzer) Analyze(input string) (Result, error) {
 			break
 		}
 	}
+	defer b.active.Add(-1)
 	b.started <- input
-	<-b.release
-	b.active.Add(-1)
-	return Result{Host: input}, nil
+	select {
+	case <-b.release:
+		return Result{Host: input}, nil
+	case <-ctx.Done():
+		return Result{}, ctx.Err()
+	}
 }
 
 func newBlockingManager(t *testing.T, workers, queueSize int) (*Manager, *blockingAnalyzer) {

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"testing"
 )
@@ -67,7 +68,7 @@ func TestAnalyze(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := URLAnalyzer{}.Analyze(tc.input)
+			got, err := URLAnalyzer{}.Analyze(context.Background(), tc.input)
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
@@ -79,7 +80,7 @@ func TestAnalyze(t *testing.T) {
 }
 
 func TestAnalyzeInvalid(t *testing.T) {
-	_, err := URLAnalyzer{}.Analyze("")
+	_, err := URLAnalyzer{}.Analyze(context.Background(), "")
 	if !errors.Is(err, ErrInvalidInput) {
 		t.Fatalf("err = %v, want ErrInvalidInput", err)
 	}
