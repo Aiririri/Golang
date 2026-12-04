@@ -1,64 +1,100 @@
-# SIS: URL Analyzer (Checkpoint 2)
+# SIS: URL Analyzer (Checkpoint 3)
 
-A small in-memory Go application. A task is a unit of work: analyze one URL and produce a result.
-Checkpoint 2 adds concurrent processing with a worker pool and a bounded queue.
+An in-memory Go service. A task is a unit of work: analyze one URL and produce a result.
+Tasks are accepted over HTTP, queued in a bounded queue and processed by a pool of workers.
 
-## Run
+## Build and run
 
 ```bash
-go run .
-go run . https://go.dev/doc/install https://example.com:8080/a/b?x=1
-
-gofmt -l .
-go vet ./...
-go test ./...
-go test -race ./...
+go build -o sis .
+./sis                                   # listens on :8080
+./sis -addr :9000 -workers 4 -queue 20  # custom settings
+go run . -delay 2s                      # simulate slow processing (useful to watch shutdown)
 ```
 
-## Task processing logic
+Flags:
 
-- Input: a URL string.
-- Validation: not empty, parsable, scheme is http or https, host is present, port (if given) is 1-65535.
-  Invalid input is rejected with ErrInvalidInput.
-- Processing: the URL is parsed into scheme, host, port, secure flag, path, path depth,
-  number of query parameters and fragment flag.
-- Result: a Result struct stored in the task.
+| Flag | Default | Meaning |
+|------|---------|---------|
+| `-addr` | `:8080` | listen address |
+| `-workers` | `3` | number of worker goroutines (at least 2) |
+| `-queue` | `10` | capacity of the task queue |
+| `-task-timeout` | `30s` | time limit for processing one task |
+| `-shutdown-timeout` | `10s` | time limit for graceful shutdown |
+| `-delay` | `0` | extra simulated processing time per task (stands in for a slow operation such as a network lookup) |
 
-## Creating and submitting tasks
+Stop the server with Ctrl+C or SIGTERM.
 
-```go
-m, err := NewManager(URLAnalyzer{}, 3, 10)
-t, err := m.Create("https://example.com")
-err = m.Submit(t.ID)
-got, err := m.Get(t.ID)
-m.Stop()
+## HTTP API
+
+### POST /tasks
+
+Creates a task and puts it into the queue. It returns immediately, without waiting for processing.
+
+```bash
+curl -i -X POST localhost:8080/tasks -d '{"url":"https://example.com:8443/docs/go?lang=en#top"}'
 ```
 
-- Create validates the input, assigns an ID and stores the task as pending. Nothing is processed yet.
-- Submit puts the task ID into the queue and returns immediately. It does not wait for processing.
-- Get returns a copy of the task at any time, also while other tasks are being processed.
-- Stop shuts the pool down and waits for the workers.
-
-## Worker pool
-
-- NewManager starts a fixed number of worker goroutines (at least 2). The demo in main.go uses 3 workers.
-- All workers read task IDs from one shared channel (the queue). A worker takes a task, processes it,
-  and then takes the next one. Workers do not exit after a single task.
-- Different workers process different tasks at the same time. The order in which tasks finish is not guaranteed.
-- The number of goroutines never depends on the number of tasks.
-
 ```
-Create --> tasks map (protected by a mutex)
-Submit --> queue (bounded channel) --> worker 1 --\
-                                   --> worker 2 ---+--> analyzer --> result stored in the task
-                                   --> worker 3 --/
+HTTP/1.1 202 Accepted
+Content-Type: application/json
+Location: /tasks/task-1
+
+{"id":"task-1","status":"queued","url":"https://example.com:8443/docs/go?lang=en#top"}
 ```
 
-## Queue capacity and full queue
+Windows cmd does not understand single quotes. Use `curl.exe -X POST localhost:8080/tasks -d "{\"url\":\"https://go.dev\"}"`.
 
-- The queue is a buffered channel. The capacity is set in NewManager (10 in the demo).
-- When the queue is full, Submit does not block. It returns ErrQueueFull right away and the task
-  stays pending, so it can be submitted again later.
+### GET /tasks/{id}
+
+Returns the current state of the task and the result when it is ready.
+
+```bash
+curl localhost:8080/tasks/task-1
+```
+
+```json
+{
+  "id": "task-1",
+  "status": "completed",
+  "url": "https://example.com:8443/docs/go?lang=en#top",
+  "result": {
+    "scheme": "https", "host": "example.com", "port": 8443, "is_secure": true,
+    "path": "/docs/go", "path_depth": 2, "query_params": 1, "has_fragment": true
+  }
+}
+```
+
+If processing failed or timed out, the response has `"status": "failed"` and an `"error"` field, and no `result`.
+
+### Status codes
+
+| Code | When |
+|------|------|
+| 202 | task accepted and queued |
+| 200 | task found |
+| 400 | malformed JSON, unknown field, empty body, or invalid URL (empty, no host, not http/https, bad port) |
+| 404 | task does not exist |
+| 405 | wrong method for the path |
+| 413 | request body larger than 1 MB |
+| 503 | queue is full (with `Retry-After: 1`) or the service is shutting down |
+
+Errors are JSON: `{"error": "message"}`.
+
+## How the API uses the worker pool
+
+- `POST /tasks` calls `Manager.Enqueue`. It validates the URL, and under one lock checks that the pool is running
+  and tries to put the task ID into the bounded channel without blocking. If the queue is full, no task is created
+  and the client gets 503, so rejected requests do not pile up in memory.
+- Handlers never analyze URLs themselves. Only worker goroutines call the analyzer.
+- `GET /tasks/{id}` takes a read lock and returns a copy of the task, so it works while other tasks are being processed.
+- Each request is handled in its own goroutine by `net/http`, and all shared data is protected by the manager's `sync.RWMutex`.
+
+```
+POST /tasks --> Enqueue --> bounded queue --> worker 1 --\
+                                          --> worker 2 ---+--> analyzer --> result stored in the task
+GET /tasks/{id} --> Get (read lock) <-----> worker 3 --/
+```
 
 ## Task lifecycle
 
@@ -68,52 +104,65 @@ pending --> queued --> processing --> completed
                            +--------> failed
 ```
 
-| From       | Allowed to          |
-|------------|---------------------|
-| pending    | queued              |
-| queued     | processing          |
-| processing | completed, failed   |
-| completed  | nothing (final)     |
-| failed     | nothing (final)     |
+| From | Allowed to |
+|------|------------|
+| pending | queued |
+| queued | processing |
+| processing | completed, failed |
+| completed, failed | nothing (final) |
 
-- pending: created, not submitted.
-- queued: accepted by Submit and waiting in the queue.
-- processing: a worker is analyzing the task.
-- completed: the result is stored. failed: the analyzer returned an error, which is stored in the task.
+`pending` is used only when a task is created with `Create` and not yet submitted. Tasks created through HTTP start as `queued`.
 
-Submitting a task that is not pending (queued, processing, completed or failed) returns
-ErrInvalidTransition and does not change the task. A task can be processed only once.
+## Cancellation and timeouts
 
-## Synchronization
+- Every task is processed with its own context: `context.WithTimeout(manager context, task timeout)`.
+  The analyzer receives this context (`Analyze(ctx, input)`) and stops when it is done.
+- The context is derived from the manager's own context, not from the HTTP request. A client that disconnects
+  or cancels its request does not cancel a task that was already accepted.
+- If the task timeout expires, the task ends as `failed` with the error `context deadline exceeded`.
+  It is never marked `completed` and has no result.
+- The manager context is canceled only when shutdown runs out of time (see below). Running and queued tasks then end as
+  `failed` with `context canceled`, so no task stays in `queued` or `processing`.
+- The URL analyzer is fast, so `-delay` adds a cancellable wait to make timeouts and cancellation visible.
 
-- One sync.RWMutex protects the tasks map, the ID counter, the stopped flag and every field of every Task.
-- Submit, Create and the worker's state changes take the write lock. Get takes the read lock.
-- Get returns a copy of the task, so callers never share memory with the stored task.
-- The lock is not held while a task is being analyzed. A worker locks to move the task to
-  processing, unlocks, runs the analyzer, then locks again to store the result and the final status.
-- Two workers cannot process the same task: a task ID is queued only once (pending to queued is
-  allowed only once), and a worker moves it to processing under the lock.
-- Submit sends to the queue under the write lock using a non-blocking send, so it never waits while holding the lock.
+## Graceful shutdown
 
-## Stopping
+1. On Ctrl+C or SIGTERM a shutdown deadline (`-shutdown-timeout`) starts.
+2. `http.Server.Shutdown` stops the listener and waits for requests that are already running. New connections are refused.
+3. `Manager.Shutdown` marks the pool as stopped (new submissions get `ErrStopped`, HTTP 503) and closes the queue.
+4. Workers finish every task that was already accepted, then exit. Shutdown waits for them with a `WaitGroup`.
+5. If everything finishes before the deadline, the program exits normally.
+6. If the deadline expires first, the manager context is canceled so running tasks stop, the error
+   `shutdown: context deadline exceeded` is reported and the program exits with code 1. In this case
+   not all accepted tasks are guaranteed to finish normally: unfinished ones end as `failed`.
 
-- Stop sets the stopped flag and closes the queue under the lock, then waits for all workers with a WaitGroup.
-- Only Manager closes the queue. Closing and sending both happen under the same lock, and Submit checks the stopped flag
-  first, so a send on a closed channel is impossible.
-- Workers read the queue with range, so after the close they first finish all tasks that are already in the queue
-  and then exit. Accepted tasks are not lost.
-- After Stop, Submit returns ErrStopped. Create still works but such tasks stay pending.
-- Calling Stop again is safe: it does nothing and returns after the workers have finished.
+The queue is closed by the manager under the same lock that `Submit` and `Enqueue` use, so sending to a closed channel is impossible.
+Calling shutdown more than once is safe.
 
 ## Errors
 
-ErrInvalidInput, ErrNotFound, ErrInvalidTransition, ErrQueueFull, ErrStopped, ErrInvalidConfig.
-They are returned as errors and checked with errors.Is.
+`ErrInvalidInput`, `ErrNotFound`, `ErrInvalidTransition`, `ErrQueueFull`, `ErrStopped`, `ErrInvalidConfig`.
+They are returned as errors, checked with `errors.Is` and mapped to HTTP status codes in `api.go`.
 
 ## Files
 
-- task.go: Task, Status, Result, errors, allowed transitions
-- analyzer.go: URL validation and analysis
-- manager.go: Analyzer interface, Manager, queue, worker pool, Stop
-- main.go: demo
-- *_test.go: unit tests; concurrency_test.go covers the worker pool, full queue, shutdown and races
+- `task.go`: Task, Status, Result, errors, allowed transitions
+- `analyzer.go`: URL validation and context-aware analysis
+- `manager.go`: Analyzer interface, Manager, bounded queue, worker pool, Enqueue, Shutdown
+- `api.go`: HTTP handlers
+- `server.go`: HTTP server with graceful shutdown
+- `main.go`: flags and signal handling
+- `*_test.go`: unit and integration tests
+
+## Tests
+
+```bash
+gofmt -l .
+go vet ./...
+go test ./...
+go test -race ./...
+```
+
+Tests cover the HTTP API (`httptest`), asynchronous processing, a full queue, concurrent requests, context cancellation,
+task and shutdown timeouts, graceful shutdown with a real listener, and rejection of submissions after shutdown.
+Tests that need tasks to be "in progress" use a blocking analyzer controlled with channels instead of `time.Sleep`.
